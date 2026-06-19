@@ -1,0 +1,45 @@
+# Build artifacts
+*.o
+*.so
+*.a
+*.d
+*.debug.o
+*.gcov.o
+*.gcno
+*.gcda
+*.dep
+*.lo
+
+# Test executables
+test_arena
+test_csv_config
+test_csv_utils
+test_csv_parser
+test_csv_writer
+test_csv_reader
+run_all_tests
+
+# Build directories
+build/
+dist/
+coverage.info
+profile.txt
+gmon.out
+scan-build-results/
+
+# Temporary files
+*.tmp
+*.temp
+*~
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+
+# Test CSV files generated during testing
+test_*.csv
