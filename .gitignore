@@ -31,6 +31,9 @@ modules/
 build/
 run-tests.php
 
+# Benchmark artifacts
+benchmark/bench_c
+
 # Test files and results
 tests/*.diff
 tests/*.exp

@@ -38,6 +38,11 @@ typedef struct _php_fastcsv_reader_object {
 typedef struct _php_fastcsv_writer_object {
     CSVWriter *writer;
     Arena *arena;
+    char **fields;
+    char **field_names;
+    char **field_values;
+    zend_string **converted_strings;
+    int buffer_capacity;
     zend_object std;
 } php_fastcsv_writer_object;
 
@@ -46,6 +51,10 @@ typedef struct _php_fastcsv_config_object {
     Arena *arena;
     zend_object std;
 } php_fastcsv_config_object;
+
+// Internal functions
+zend_string* php_fastcsv_read_line(FILE *file);
+bool php_fastcsv_parse_line_to_zval(zend_string *line, zval *return_value, const CSVConfig *config);
 
 // Method declarations
 PHP_MINIT_FUNCTION(fastcsv);

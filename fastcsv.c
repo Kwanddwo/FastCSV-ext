@@ -59,6 +59,11 @@ static zend_object *fastcsv_writer_create_object(zend_class_entry *class_type) {
     intern->writer = NULL;
     intern->arena = emalloc(sizeof(Arena));
     arena_create(intern->arena, 1024 * 1024);
+    intern->fields = NULL;
+    intern->field_names = NULL;
+    intern->field_values = NULL;
+    intern->converted_strings = NULL;
+    intern->buffer_capacity = 0;
     
     zend_object_std_init(&intern->std, class_type);
     object_properties_init(&intern->std, class_type);
@@ -115,6 +120,23 @@ static void fastcsv_writer_free_object(zend_object *object) {
         intern->writer = NULL;
     }
     
+    if (intern->fields) {
+        efree(intern->fields);
+        intern->fields = NULL;
+    }
+    if (intern->field_names) {
+        efree(intern->field_names);
+        intern->field_names = NULL;
+    }
+    if (intern->field_values) {
+        efree(intern->field_values);
+        intern->field_values = NULL;
+    }
+    if (intern->converted_strings) {
+        efree(intern->converted_strings);
+        intern->converted_strings = NULL;
+    }
+    
     if (intern->arena) {
         arena_destroy(intern->arena);
         efree(intern->arena);
@@ -140,6 +162,197 @@ static void fastcsv_config_free_object(zend_object *object) {
     
     zend_object_std_dtor(&intern->std);
 }
+
+// ── Zend-aware CSV line reader ──────────────────────────────────────────
+// Reads one CSV record from file, handling quoted fields with embedded
+// newlines, \r\n line endings, and "" enclosure escapes.
+// Returns a zend_string* (PHP heap), or NULL on EOF.
+// This replaces read_full_record() from csv_parser.c, allocating on PHP's
+// heap instead of the arena, avoiding one intermediate copy.
+zend_string* php_fastcsv_read_line(FILE *file) {
+    if (!file) return NULL;
+
+    size_t capacity = 256;
+    size_t len = 0;
+    bool in_quotes = false;
+    char *buf = emalloc(capacity);
+    int c;
+
+    while ((c = fgetc(file)) != EOF) {
+        if (len >= capacity - 1) {
+            capacity *= 2;
+            buf = erealloc(buf, capacity);
+        }
+
+        if (c == '"') {
+            if (in_quotes) {
+                int next_c = fgetc(file);
+                if (next_c == '"') {
+                    buf[len++] = '"';
+                    buf[len++] = '"';
+                } else {
+                    buf[len++] = '"';
+                    in_quotes = false;
+                    if (next_c != EOF) {
+                        ungetc(next_c, file);
+                    }
+                }
+            } else {
+                in_quotes = true;
+                buf[len++] = '"';
+            }
+        } else if (c == '\n' || c == '\r') {
+            if (!in_quotes) {
+                if (c == '\r') {
+                    int next_c = fgetc(file);
+                    if (next_c != '\n' && next_c != EOF) {
+                        ungetc(next_c, file);
+                    }
+                }
+                break;
+            } else {
+                buf[len++] = c;
+            }
+        } else {
+            buf[len++] = c;
+        }
+    }
+
+    if (len == 0 && c == EOF) {
+        efree(buf);
+        return NULL;
+    }
+
+    buf[len] = '\0';
+    zend_string *result = zend_string_init(buf, len, 0);
+    efree(buf);
+    return result;
+}
+
+// ── Zend-aware CSV line parser ──────────────────────────────────────────
+// Parses a raw CSV line directly into a PHP zval array, allocating
+// zend_string per field via zend_string_init + add_next_index_str.
+// This replaces csv_parse_line_inplace() + the manual PHP loop, eliminating
+// the intermediate arena copy (one alloc + one memcpy per field).
+// Returns true on success, false on malformed input (unclosed quote).
+bool php_fastcsv_parse_line_to_zval(zend_string *line, zval *return_value, const CSVConfig *config) {
+    const char *str = ZSTR_VAL(line);
+    size_t len = ZSTR_LEN(line);
+    char delimiter = config->delimiter;
+    char enclosure = config->enclosure;
+
+    enum { FIELD_START, UNQUOTED_FIELD, QUOTED_FIELD, FIELD_END } state = FIELD_START;
+    const char *field_start = str;
+    size_t field_len = 0;
+
+    for (size_t pos = 0; pos < len; pos++) {
+        char c = str[pos];
+
+        switch (state) {
+            case FIELD_START:
+                if (c == enclosure) {
+                    state = QUOTED_FIELD;
+                    field_start = &str[pos + 1];
+                    field_len = 0;
+                } else if (c == delimiter) {
+                    add_next_index_stringl(return_value, "", 0);
+                    field_start = &str[pos + 1];
+                } else {
+                    state = UNQUOTED_FIELD;
+                    field_start = &str[pos];
+                    field_len = 1;
+                }
+                break;
+
+            case UNQUOTED_FIELD:
+                if (c == delimiter) {
+                    size_t trimmed = field_len;
+                    const char *fs = field_start;
+                    while (trimmed > 0 && (fs[trimmed - 1] == ' ' || fs[trimmed - 1] == '\t')) {
+                        trimmed--;
+                    }
+                    add_next_index_stringl(return_value, fs, trimmed);
+                    state = FIELD_START;
+                    field_start = &str[pos + 1];
+                    field_len = 0;
+                } else {
+                    field_len++;
+                }
+                break;
+
+            case QUOTED_FIELD:
+                if (c == enclosure) {
+                    if (pos + 1 < len && str[pos + 1] == enclosure) {
+                        field_len += 2;
+                        pos++;
+                    } else {
+                        state = FIELD_END;
+                    }
+                } else {
+                    field_len++;
+                }
+                break;
+
+            case FIELD_END:
+                if (c == delimiter) {
+                    zend_string *zs = zend_string_alloc(field_len, 0);
+                    char *dst = ZSTR_VAL(zs);
+                    size_t dst_len = 0;
+                    for (size_t i = 0; i < field_len; i++) {
+                        if (field_start[i] == enclosure && i + 1 < field_len && field_start[i + 1] == enclosure) {
+                            dst[dst_len++] = enclosure;
+                            i++;
+                        } else {
+                            dst[dst_len++] = field_start[i];
+                        }
+                    }
+                    dst[dst_len] = '\0';
+                    ZSTR_LEN(zs) = dst_len;
+                    add_next_index_str(return_value, zs);
+
+                    state = FIELD_START;
+                    field_start = &str[pos + 1];
+                }
+                break;
+        }
+    }
+
+    if (state == QUOTED_FIELD) {
+        return false;
+    }
+
+    if (state == FIELD_END) {
+        zend_string *zs = zend_string_alloc(field_len, 0);
+        char *dst = ZSTR_VAL(zs);
+        size_t dst_len = 0;
+        for (size_t i = 0; i < field_len; i++) {
+            if (field_start[i] == enclosure && i + 1 < field_len && field_start[i + 1] == enclosure) {
+                dst[dst_len++] = enclosure;
+                i++;
+            } else {
+                dst[dst_len++] = field_start[i];
+            }
+        }
+        dst[dst_len] = '\0';
+        ZSTR_LEN(zs) = dst_len;
+        add_next_index_str(return_value, zs);
+    } else if (field_len > 0 || state == FIELD_START) {
+        if (state == FIELD_START) {
+            add_next_index_stringl(return_value, "", 0);
+        } else {
+            size_t trimmed = field_len;
+            const char *fs = field_start;
+            while (trimmed > 0 && (fs[trimmed - 1] == ' ' || fs[trimmed - 1] == '\t')) {
+                trimmed--;
+            }
+            add_next_index_stringl(return_value, fs, trimmed);
+        }
+    }
+
+    return true;
+}
+
+// ── End internal functions ──────────────────────────────────────────────
 
 PHP_METHOD(FastCSVReader, __construct) {
     zval *param_zval;
@@ -218,30 +431,31 @@ PHP_METHOD(FastCSVReader, getHeaders) {
 
 PHP_METHOD(FastCSVReader, nextRecord) {
     php_fastcsv_reader_object *intern;
-    CSVRecord *record;
-    int i;
     
     ZEND_PARSE_PARAMETERS_NONE();
     
     intern = Z_FASTCSV_READER_P(getThis());
     
-    if (!intern->reader) {
+    if (!intern->reader || !intern->reader->file) {
         zend_throw_exception(zend_ce_exception, "Reader not initialized", 0);
         RETURN_THROWS();
     }
     
-    record = csv_reader_next_record(intern->reader);
-    if (!record) {
+    zend_string *line = php_fastcsv_read_line(intern->reader->file);
+    if (!line) {
         RETURN_NULL();
     }
     
+    intern->reader->line_number++;
+    
     array_init(return_value);
-    for (i = 0; i < record->field_count; i++) {
-        if (record->fields[i]) {
-            add_next_index_string(return_value, record->fields[i]);
-        } else {
-            add_next_index_null(return_value);
-        }
+    bool ok = php_fastcsv_parse_line_to_zval(line, return_value, intern->reader->config);
+    
+    zend_string_release(line);
+    
+    if (!ok) {
+        zval_ptr_dtor(return_value);
+        RETURN_NULL();
     }
 }
 
@@ -445,13 +659,18 @@ PHP_METHOD(FastCSVWriter, __construct) {
         zend_throw_exception(zend_ce_exception, "Failed to create CSV file", 0);
         RETURN_THROWS();
     }
+    
+    int capacity = header_count > 0 ? header_count : 64;
+    intern->fields = emalloc(capacity * sizeof(char*));
+    intern->field_names = emalloc(capacity * sizeof(char*));
+    intern->field_values = emalloc(capacity * sizeof(char*));
+    intern->converted_strings = emalloc(capacity * sizeof(zend_string*));
+    intern->buffer_capacity = capacity;
 }
 
 PHP_METHOD(FastCSVWriter, writeRecord) {
     zval *fields_array;
     php_fastcsv_writer_object *intern;
-    char **fields;
-    zend_string **converted_strings;
     int field_count;
     zval *field_val;
     int i;
@@ -473,34 +692,35 @@ PHP_METHOD(FastCSVWriter, writeRecord) {
         RETURN_FALSE;
     }
     
-    fields = emalloc(field_count * sizeof(char*));
-    converted_strings = ecalloc(field_count, sizeof(zend_string*));
+    if (field_count > intern->buffer_capacity) {
+        intern->buffer_capacity = field_count * 2;
+        intern->fields = erealloc(intern->fields, intern->buffer_capacity * sizeof(char*));
+        intern->converted_strings = erealloc(intern->converted_strings, intern->buffer_capacity * sizeof(zend_string*));
+    }
     
     i = 0;
     ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(fields_array), field_val) {
         if (Z_TYPE_P(field_val) == IS_STRING) {
-            fields[i] = Z_STRVAL_P(field_val);
-            converted_strings[i] = NULL;
+            intern->fields[i] = Z_STRVAL_P(field_val);
+            intern->converted_strings[i] = NULL;
         } else if (Z_TYPE_P(field_val) == IS_NULL) {
-            fields[i] = "";
-            converted_strings[i] = NULL;
+            intern->fields[i] = "";
+            intern->converted_strings[i] = NULL;
         } else {
-            converted_strings[i] = zval_get_string(field_val);
-            fields[i] = ZSTR_VAL(converted_strings[i]);
+            intern->converted_strings[i] = zval_get_string(field_val);
+            intern->fields[i] = ZSTR_VAL(intern->converted_strings[i]);
         }
         i++;
     } ZEND_HASH_FOREACH_END();
     
-    result = csv_writer_write_record(intern->writer, fields, field_count);
+    result = csv_writer_write_record(intern->writer, intern->fields, field_count);
     
     for (i = 0; i < field_count; i++) {
-        if (converted_strings[i]) {
-            zend_string_release(converted_strings[i]);
+        if (intern->converted_strings[i]) {
+            zend_string_release(intern->converted_strings[i]);
+            intern->converted_strings[i] = NULL;
         }
     }
-    
-    efree(fields);
-    efree(converted_strings);
     
     if (result != CSV_WRITER_OK) {
         zend_throw_exception(zend_ce_exception, csv_writer_error_string(result), 0);
@@ -513,9 +733,6 @@ PHP_METHOD(FastCSVWriter, writeRecord) {
 PHP_METHOD(FastCSVWriter, writeRecordMap) {
     zval *fields_map;
     php_fastcsv_writer_object *intern;
-    char **field_names;
-    char **field_values;
-    zend_string **converted_strings;
     int field_count;
     zend_string *key;
     zval *val;
@@ -538,39 +755,39 @@ PHP_METHOD(FastCSVWriter, writeRecordMap) {
         RETURN_FALSE;
     }
     
-    field_names = emalloc(field_count * sizeof(char*));
-    field_values = emalloc(field_count * sizeof(char*));
-    converted_strings = ecalloc(field_count, sizeof(zend_string*));
+    if (field_count > intern->buffer_capacity) {
+        intern->buffer_capacity = field_count * 2;
+        intern->field_names = erealloc(intern->field_names, intern->buffer_capacity * sizeof(char*));
+        intern->field_values = erealloc(intern->field_values, intern->buffer_capacity * sizeof(char*));
+        intern->converted_strings = erealloc(intern->converted_strings, intern->buffer_capacity * sizeof(zend_string*));
+    }
     
     i = 0;
     ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(fields_map), key, val) {
         if (key) {
-            field_names[i] = ZSTR_VAL(key);
+            intern->field_names[i] = ZSTR_VAL(key);
             if (Z_TYPE_P(val) == IS_STRING) {
-                field_values[i] = Z_STRVAL_P(val);
-                converted_strings[i] = NULL;
+                intern->field_values[i] = Z_STRVAL_P(val);
+                intern->converted_strings[i] = NULL;
             } else if (Z_TYPE_P(val) == IS_NULL) {
-                field_values[i] = "";
-                converted_strings[i] = NULL;
+                intern->field_values[i] = "";
+                intern->converted_strings[i] = NULL;
             } else {
-                converted_strings[i] = zval_get_string(val);
-                field_values[i] = ZSTR_VAL(converted_strings[i]);
+                intern->converted_strings[i] = zval_get_string(val);
+                intern->field_values[i] = ZSTR_VAL(intern->converted_strings[i]);
             }
             i++;
         }
     } ZEND_HASH_FOREACH_END();
     
-    result = csv_writer_write_record_map(intern->writer, field_names, field_values, field_count);
+    result = csv_writer_write_record_map(intern->writer, intern->field_names, intern->field_values, field_count);
     
     for (i = 0; i < field_count; i++) {
-        if (converted_strings[i]) {
-            zend_string_release(converted_strings[i]);
+        if (intern->converted_strings[i]) {
+            zend_string_release(intern->converted_strings[i]);
+            intern->converted_strings[i] = NULL;
         }
     }
-    
-    efree(field_names);
-    efree(field_values);
-    efree(converted_strings);
     
     if (result != CSV_WRITER_OK) {
         zend_throw_exception(zend_ce_exception, csv_writer_error_string(result), 0);
