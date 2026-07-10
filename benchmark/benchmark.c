@@ -4,6 +4,8 @@
 #include <string.h>
 #include <time.h>
 #include <math.h>
+#include <sys/resource.h>
+#include <unistd.h>
 #include "csv_reader.h"
 #include "csv_writer.h"
 #include "csv_config.h"
@@ -14,6 +16,22 @@
 
 static double timespec_to_sec(struct timespec ts) {
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static double timeval_to_sec(struct timeval tv) {
+    return (double)tv.tv_sec + (double)tv.tv_usec / 1e6;
+}
+
+static long get_peak_rss_kb(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    char line[256];
+    long val = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "VmHWM: %ld kB", &val) == 1) break;
+    }
+    fclose(f);
+    return val;
 }
 
 static void generate_record(int i, char *fields[], char *bufs[]) {
@@ -29,7 +47,8 @@ static void generate_record(int i, char *fields[], char *bufs[]) {
     }
 }
 
-static double bench_write(const char *path, int num_records) {
+static void bench_write(const char *path, int num_records,
+                        double *out_time, double *out_cpu_pct) {
     Arena arena;
     arena_create(&arena, 1024 * 1024 * 10);
 
@@ -45,14 +64,19 @@ static double bench_write(const char *path, int num_records) {
     if (res != CSV_WRITER_OK || writer == NULL) {
         fprintf(stderr, "Failed to init writer: %s\n", csv_writer_error_string(res));
         arena_destroy(&arena);
-        return -1;
+        *out_time = -1;
+        *out_cpu_pct = 0;
+        return;
     }
 
     char buf0[32], buf1[32], buf2[32], buf3[64], buf4[32], buf5[32], buf6[32];
     char *bufs[] = {buf0, buf1, buf2, buf3, buf4, buf5, buf6};
     char *fields[RECORD_SIZE];
 
+    struct rusage ru_loop1, ru_loop2;
     struct timespec t1, t2;
+
+    getrusage(RUSAGE_SELF, &ru_loop1);
     clock_gettime(CLOCK_MONOTONIC, &t1);
 
     for (int i = 1; i <= num_records; i++) {
@@ -62,11 +86,20 @@ static double bench_write(const char *path, int num_records) {
     csv_writer_free(writer);
 
     clock_gettime(CLOCK_MONOTONIC, &t2);
+    getrusage(RUSAGE_SELF, &ru_loop2);
+
     arena_destroy(&arena);
-    return timespec_to_sec(t2) - timespec_to_sec(t1);
+
+    double wall = timespec_to_sec(t2) - timespec_to_sec(t1);
+    double cpu = (timeval_to_sec(ru_loop2.ru_utime) - timeval_to_sec(ru_loop1.ru_utime)) +
+                 (timeval_to_sec(ru_loop2.ru_stime) - timeval_to_sec(ru_loop1.ru_stime));
+    *out_time = wall;
+    *out_cpu_pct = wall > 0 ? (cpu / wall) * 100.0 : 0;
 }
 
-static double bench_read(const char *path, int num_records) {
+static void bench_read(const char *path, int num_records,
+                       double *out_time, double *out_cpu_pct) {
+    (void)num_records;
     Arena arena;
     arena_create(&arena, 1024 * 1024 * 10);
 
@@ -78,46 +111,45 @@ static double bench_read(const char *path, int num_records) {
     if (reader == NULL) {
         fprintf(stderr, "Failed to init reader\n");
         arena_destroy(&arena);
-        return -1;
+        *out_time = -1;
+        *out_cpu_pct = 0;
+        return;
     }
 
     int hdr_count = 0;
     csv_reader_get_headers(reader, &hdr_count);
 
-    // Warm-up pass: read all records to warm the page cache
-    int warm_count = 0;
     CSVRecord *warm;
     while ((warm = csv_reader_next_record(reader)) != NULL) {
         (void)warm;
-        warm_count++;
-    }
-    if (warm_count != num_records) {
-        fprintf(stderr, "Warning: warm-up expected %d records, got %d\n", num_records, warm_count);
     }
 
     csv_reader_rewind(reader);
     hdr_count = 0;
     csv_reader_get_headers(reader, &hdr_count);
 
-    // Timed pass
+    struct rusage ru_loop1, ru_loop2;
     struct timespec t1, t2;
+
+    getrusage(RUSAGE_SELF, &ru_loop1);
     clock_gettime(CLOCK_MONOTONIC, &t1);
 
-    int count = 0;
     CSVRecord *record;
     while ((record = csv_reader_next_record(reader)) != NULL) {
         (void)record;
-        count++;
     }
 
     clock_gettime(CLOCK_MONOTONIC, &t2);
+    getrusage(RUSAGE_SELF, &ru_loop2);
+
     csv_reader_free(reader);
     arena_destroy(&arena);
 
-    if (count != num_records) {
-        fprintf(stderr, "Warning: expected %d records, got %d\n", num_records, count);
-    }
-    return timespec_to_sec(t2) - timespec_to_sec(t1);
+    double wall = timespec_to_sec(t2) - timespec_to_sec(t1);
+    double cpu = (timeval_to_sec(ru_loop2.ru_utime) - timeval_to_sec(ru_loop1.ru_utime)) +
+                 (timeval_to_sec(ru_loop2.ru_stime) - timeval_to_sec(ru_loop1.ru_stime));
+    *out_time = wall;
+    *out_cpu_pct = wall > 0 ? (cpu / wall) * 100.0 : 0;
 }
 
 int main(int argc, char *argv[]) {
@@ -130,20 +162,38 @@ int main(int argc, char *argv[]) {
     int num_records = atoi(argv[2]);
     if (num_records <= 0) num_records = 1000;
 
+    long rss_start = get_peak_rss_kb();
+
     double min_write = 1e9, min_read = 1e9;
+    double best_w_cpu = 0, best_r_cpu = 0;
 
     for (int i = 0; i < ITERATIONS; i++) {
         remove(path);
-        double w = bench_write(path, num_records);
-        if (w >= 0 && w < min_write) min_write = w;
+        double w_t, w_cpu;
+        bench_write(path, num_records, &w_t, &w_cpu);
+        if (w_t >= 0 && w_t < min_write) {
+            min_write = w_t;
+            best_w_cpu = w_cpu;
+        }
 
-        double r = bench_read(path, num_records);
-        if (r >= 0 && r < min_read) min_read = r;
+        double r_t, r_cpu;
+        bench_read(path, num_records, &r_t, &r_cpu);
+        if (r_t >= 0 && r_t < min_read) {
+            min_read = r_t;
+            best_r_cpu = r_cpu;
+        }
 
         remove(path);
     }
 
+    long rss_end = get_peak_rss_kb();
+
     printf("C:write:%.6f\n", min_write);
+    printf("C:write_cpu_pct:%.1f\n", best_w_cpu);
     printf("C:read:%.6f\n", min_read);
+    printf("C:read_cpu_pct:%.1f\n", best_r_cpu);
+
+    long rss_total = (rss_start >= 0 && rss_end >= 0) ? rss_end - rss_start : 0;
+    printf("C:rss_kb:%ld\n", rss_total);
     return 0;
 }

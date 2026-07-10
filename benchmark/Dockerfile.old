@@ -1,0 +1,35 @@
+FROM php:8.3-cli
+
+ENV FASTCSV_LABEL="Old (arena only)"
+
+RUN apt-get update && apt-get install -y \
+        git \
+        bc \
+        autoconf \
+        libtool \
+        pkg-config \
+        build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN docker-php-source extract
+
+COPY . /repo
+WORKDIR /repo
+
+RUN cp -r benchmark /tmp/benchmark
+
+RUN git checkout -f main
+
+RUN rm -rf benchmark && cp -r /tmp/benchmark benchmark
+
+RUN rm -f Makefile Makefile.fragments Makefile.objects Makefile.global 2>/dev/null; \
+    rm -f libtool config.h config.h.in config.status config.log aclocal.m4 2>/dev/null; \
+    rm -rf .libs/ 2>/dev/null; rm -f *.lo *.la *.o *.dep 2>/dev/null; \
+    rm -rf lib/.libs/ 2>/dev/null; rm -f lib/*.o lib/*.lo lib/*.la lib/*.dep 2>/dev/null; \
+    phpize && ./configure && make -j$(nproc) install
+
+RUN docker-php-ext-enable fastcsv
+
+RUN docker-php-source delete
+
+CMD ["bash", "/repo/benchmark/run_docker.sh"]

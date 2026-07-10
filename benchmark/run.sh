@@ -15,14 +15,21 @@ if ! command -v php &>/dev/null; then
     exit 1
 fi
 
-echo "=================================================="
+echo "================================================================"
 echo "  FastCSV Performance Benchmark"
 echo "  Comparing: C library | PHP+FastCSV | PHP+SplFileObject"
 echo "  5 iterations per impl, min time reported"
 echo "  Separate temp files per impl"
 echo "  Warm-up pass before timed reads"
-echo "=================================================="
+echo "  CPU% = (user+sys CPU time / wall time) * 100"
+echo "  RSS (KB) = peak VmHWM delta via /proc/self/status"
+echo "================================================================"
 echo ""
+
+fmt_num() {
+    local v="$1"
+    if [ "$v" = "N/A" ]; then printf "%s" "N/A"; else printf "%.1f" "$v"; fi
+}
 
 for n in $RECORD_COUNTS; do
     echo "--- Records: $n ---"
@@ -31,27 +38,29 @@ for n in $RECORD_COUNTS; do
     FC_PATH="/tmp/fastcsv_bench_FastCSV_${n}.csv"
     SPL_PATH="/tmp/fastcsv_bench_SplFileObject_${n}.csv"
 
-    declare -A write_t read_t
+    declare -A write_t read_t write_cpu read_cpu rss_kb
 
-    while IFS=: read -r impl op val; do
-        if [ "$op" = "write" ]; then write_t["$impl"]=$val; fi
-        if [ "$op" = "read" ];  then read_t["$impl"]=$val;  fi
-    done < <("$C_BENCH" "$C_PATH" "$n")
+    parse_output() {
+        while IFS=: read -r impl op val; do
+            case "$op" in
+                write)           write_t["$impl"]=$val ;;
+                read)            read_t["$impl"]=$val ;;
+                write_cpu_pct)   write_cpu["$impl"]=$val ;;
+                read_cpu_pct)    read_cpu["$impl"]=$val ;;
+                rss_kb)          rss_kb["$impl"]=$val ;;
+            esac
+        done
+    }
 
-    while IFS=: read -r impl op val; do
-        if [ "$op" = "write" ]; then write_t["$impl"]=$val; fi
-        if [ "$op" = "read" ];  then read_t["$impl"]=$val;  fi
-    done < <(php "$PHP_BENCH" "$FC_PATH" "$SPL_PATH" "$n")
+    parse_output < <("$C_BENCH" "$C_PATH" "$n")
+    parse_output < <(php "$PHP_BENCH" "$FC_PATH" "$SPL_PATH" "$n")
 
-    printf "\n%-20s │ %12s │ %12s │ %12s │ %10s │ %10s\n" "Implementation" "Write (s)" "Read (s)" "Total (s)" "vs C W" "vs C R"
-    printf "─────────────────────┼──────────────┼──────────────┼──────────────┼────────────┼────────────\n"
+    printf "\n%-20s │ %12s │ %12s │ %12s │ %10s │ %10s │ %7s │ %7s │ %9s\n" \
+        "Implementation" "Write (s)" "Read (s)" "Total (s)" "vs C W" "vs C R" "W CPU%" "R CPU%" "RSS (KB)"
+    printf "─────────────────────┼──────────────┼──────────────┼──────────────┼────────────┼────────────┼────────┼────────┼───────────\n"
 
     c_w="${write_t["C"]:-N/A}"
     c_r="${read_t["C"]:-N/A}"
-    f_w="${write_t["FastCSV"]:-N/A}"
-    f_r="${read_t["FastCSV"]:-N/A}"
-    s_w="${write_t["SplFileObject"]:-N/A}"
-    s_r="${read_t["SplFileObject"]:-N/A}"
 
     ratio() {
         local a="$1" b="$2"
@@ -60,7 +69,7 @@ for n in $RECORD_COUNTS; do
     }
 
     row() {
-        local name="$1" w="$2" r="$3"
+        local name="$1" w="$2" r="$3" wc="$4" rc="$5" rs="$6"
         local cw_ratio cr_ratio
         if [ "$name" = "C library" ]; then
             cw_ratio="1.00x"
@@ -75,15 +84,34 @@ for n in $RECORD_COUNTS; do
         else
             total="N/A"
         fi
+        local wc_disp rc_disp rs_disp
+        wc_disp=$(fmt_num "$wc")
+        rc_disp=$(fmt_num "$rc")
+        rs_disp=$(printf "%.0f" "$rs" 2>/dev/null || echo "N/A")
+
         if [ "$total" != "N/A" ]; then
-            printf "%-20s │ %12.6f │ %12.6f │ %12.6f │ %10s │ %10s\n" "$name" "$w" "$r" "$total" "$cw_ratio" "$cr_ratio"
+            printf "%-20s │ %12.6f │ %12.6f │ %12.6f │ %10s │ %10s │ %7s │ %7s │ %9s\n" \
+                "$name" "$w" "$r" "$total" "$cw_ratio" "$cr_ratio" "$wc_disp" "$rc_disp" "$rs_disp"
         else
-            printf "%-20s │ %12s │ %12s │ %12s │ %10s │ %10s\n" "$name" "$w" "$r" "$total" "$cw_ratio" "$cr_ratio"
+            printf "%-20s │ %12s │ %12s │ %12s │ %10s │ %10s │ %7s │ %7s │ %9s\n" \
+                "$name" "$w" "$r" "$total" "$cw_ratio" "$cr_ratio" "$wc_disp" "$rc_disp" "$rs_disp"
         fi
     }
 
-    row "C library" "$c_w" "$c_r"
-    row "PHP + FastCSV" "$f_w" "$f_r"
-    row "PHP + SplFileObject" "$s_w" "$s_r"
+    row "C library" \
+        "${write_t["C"]:-N/A}" "${read_t["C"]:-N/A}" \
+        "${write_cpu["C"]:-N/A}" "${read_cpu["C"]:-N/A}" \
+        "${rss_kb["C"]:-N/A}"
+
+    row "PHP + FastCSV" \
+        "${write_t["FastCSV"]:-N/A}" "${read_t["FastCSV"]:-N/A}" \
+        "${write_cpu["FastCSV"]:-N/A}" "${read_cpu["FastCSV"]:-N/A}" \
+        "${rss_kb["FastCSV"]:-N/A}"
+
+    row "PHP + SplFileObject" \
+        "${write_t["SplFileObject"]:-N/A}" "${read_t["SplFileObject"]:-N/A}" \
+        "${write_cpu["SplFileObject"]:-N/A}" "${read_cpu["SplFileObject"]:-N/A}" \
+        "${rss_kb["SplFileObject"]:-N/A}"
+
     echo ""
 done
